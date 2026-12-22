@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice agent</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+  button { font: inherit; padding: .5rem 1.25rem; margin-right: .5rem; }
+  #log p { margin: .5rem 0; }
+  .tool { font-family: ui-monospace, monospace; font-size: .85rem; opacity: .7; }
+</style>
+</head>
+<body>
+<h1>Voice agent</h1>
+<button id="start">Start talking</button>
+<button id="stop" disabled>Hang up</button>
+<p id="status">Not connected.</p>
+<div id="log"></div>
+
+<script>
+const RATE = 8000; // phone-quality audio, matching config.json
+const $ = id => document.getElementById(id);
+let ws, stream, context, processor, playAt = 0, playing = [];
+
+// Phone audio is "mu-law": each 16-bit sample squeezed into 8 bits.
+function toMulaw(x) {
+  let s = Math.round(Math.max(-1, Math.min(1, x)) * 32767);
+  const sign = s < 0 ? 0x80 : 0;
+  s = Math.min(Math.abs(s), 32635) + 132;
+  let exponent = 7;
+  for (let mask = 0x4000; !(s & mask) && exponent > 0; mask >>= 1) exponent--;
+  return ~(sign | (exponent << 4) | ((s >> (exponent + 3)) & 0x0f)) & 0xff;
+}
+
+function fromMulaw(byte) {
+  const u = ~byte & 0xff;
+  const s = ((((u & 0x0f) << 3) + 132) << ((u >> 4) & 7)) - 132;
+  return (u & 0x80 ? -s : s) / 32768;
+}
+
+// The mic records at about 48000 samples a second; average them down to 8000.
+function downsample(input, fromRate) {
+  const ratio = fromRate / RATE;
+  const out = new Uint8Array(Math.floor(input.length / ratio));
+  for (let i = 0; i < out.length; i++) {
+    const a = Math.floor(i * ratio), b = Math.floor((i + 1) * ratio);
+    let sum = 0;
+    for (let j = a; j < b; j++) sum += input[j];
+    out[i] = toMulaw(sum / (b - a));
+  }
+  return out;
+}
+
+function play(base64) {
+  const bytes = atob(base64);
+  if (!bytes.length) return;
+  const buffer = context.createBuffer(1, bytes.length, RATE);
+  const samples = buffer.getChannelData(0);
+  for (let i = 0; i < bytes.length; i++) samples[i] = fromMulaw(bytes.charCodeAt(i));
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  playAt = Math.max(playAt, context.currentTime);
+  source.start(playAt);
+  playAt += buffer.duration;
+  playing.push(source);
+  source.onended = () => playing = playing.filter(s => s !== source);
+}
+
+// Barge-in: you started talking, so drop whatever the agent has left to say.
+function clearPlayback() {
+  playing.forEach(s => s.stop());
+  playing = [];
+  playAt = 0;
+}
+
+function addLine(text, className) {
+  const p = document.createElement("p");
+  p.textContent = text;
+  p.className = className || "";
+  $("log").append(p);
+  p.scrollIntoView({ block: "nearest" });
+}
+
+function showEvent(e) {
+  if (e.type === "ConversationText") addLine(`${e.role === "user" ? "You" : "Agent"}: ${e.content}`);
+  if (e.type === "FunctionCallRequest") {
+    e.functions.forEach(f => addLine(`tool call: ${f.name} ${f.arguments}`, "tool"));
+  }
+  if (e.type === "Error") addLine(`Error: ${e.description}`, "tool");
+}
+
+async function start() {
+  $("start").disabled = true;
+  try {
+    // Echo cancellation keeps the agent from hearing itself through your speakers.
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+  } catch (error) {
+    $("status").textContent = `Microphone blocked: ${error.message}`;
+    $("start").disabled = false;
+    return;
+  }
+  context = new AudioContext();
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  $("stop").disabled = false;
+  $("status").textContent = "Connecting…";
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ event: "start", start: { streamSid: "browser" } }));
+    const mic = context.createMediaStreamSource(stream);
+    processor = context.createScriptProcessor(4096, 1, 1);
+    processor.onaudioprocess = event => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const bytes = downsample(event.inputBuffer.getChannelData(0), context.sampleRate);
+      ws.send(JSON.stringify({
+        event: "media",
+        media: { track: "inbound", payload: btoa(String.fromCharCode(...bytes)) }
+      }));
+    };
+    mic.connect(processor);
+    processor.connect(context.destination);
+    $("status").textContent = "Connected. Start talking.";
+  };
+  ws.onmessage = message => {
+    const data = JSON.parse(message.data);
+    if (data.event === "media") play(data.media.payload);
+    if (data.event === "clear") clearPlayback();
+    if (data.event === "log") showEvent(data.data);
+  };
+  ws.onclose = () => end("Call ended.");
+}
+
+function end(reason) {
+  if (!context) return;
+  if (processor) processor.disconnect();
+  stream.getTracks().forEach(t => t.stop());
+  clearPlayback();
+  context.close();
+  context = processor = null;
+  $("status").textContent = reason;
+  $("start").disabled = false;
+  $("stop").disabled = true;
+}
+
+$("start").onclick = start;
+$("stop").onclick = () => {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ event: "stop" }));
+  ws.close();
+  end("Call ended.");
+};
+</script>
+</body>
+</html>
