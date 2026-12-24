@@ -2,11 +2,13 @@ import asyncio
 import base64
 import json
 import os
+from datetime import datetime
 
 import websockets
 from dotenv import load_dotenv
 
-from pharmacy_functions import FUNCTION_MAP
+import database
+from repair_functions import FUNCTION_MAP
 
 load_dotenv()
 
@@ -28,7 +30,11 @@ def sts_connect():
 
 def load_config():
     with open("config.json", "r") as f:
-        return json.load(f)
+        config = json.load(f)
+    # The model doesn't know today's date, so "tomorrow" would be a guess.
+    think = config["agent"]["think"]
+    think["prompt"] = think["prompt"].replace("{now}", f"{datetime.now():%A, %Y-%m-%d, %H:%M}")
+    return config
 
 
 async def handle_barge_in(decoded, twilio_ws, streamsid):
@@ -182,6 +188,7 @@ async def twilio_handler(twilio_ws):
 
 
 async def main():
+    database.setup()
     await websockets.serve(twilio_handler, "localhost", PORT)
     print(f"Started server on port {PORT}.")
     await asyncio.Future()

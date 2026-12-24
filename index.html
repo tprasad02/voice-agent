@@ -3,21 +3,35 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Voice agent</title>
+<title>Harbor Homes repairs</title>
 <style>
   :root { color-scheme: light dark; }
-  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }
   button { font: inherit; padding: .5rem 1.25rem; margin-right: .5rem; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 2rem; }
+  section { min-width: 0; }
+  h2 { font-size: 1.1rem; }
+  h3 { font-size: .95rem; margin: 1rem 0 .25rem; }
   #log p { margin: .5rem 0; }
-  .tool { font-family: ui-monospace, monospace; font-size: .85rem; opacity: .7; }
+  .item { border-left: 4px solid #4a7fb5; padding: .25rem .75rem; margin: .5rem 0; }
+  .item.new { background: #4a7fb533; }
+  .item.alert { border-color: #c0392b; }
+  .item small { display: block; opacity: .75; }
+  .tool { overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .85rem; opacity: .7; }
 </style>
 </head>
 <body>
-<h1>Voice agent</h1>
+<h1>Harbor Homes repairs</h1>
 <button id="start">Start talking</button>
 <button id="stop" disabled>Hang up</button>
 <p id="status">Not connected.</p>
-<div id="log"></div>
+<main>
+  <section><h2>Conversation</h2><div id="log"></div></section>
+  <section>
+    <h2>Urgent alerts</h2><div id="alerts"></div>
+    <h2>Technicians' calendar</h2><div id="bookings"></div>
+  </section>
+</main>
 
 <script>
 const RATE = 8000; // phone-quality audio, matching config.json
@@ -84,10 +98,50 @@ function addLine(text, className) {
   p.scrollIntoView({ block: "nearest" });
 }
 
+let seen = null; // ids already on the page, so new ones can be highlighted
+
+function addItem(parent, key, className, title, detail) {
+  const div = document.createElement("div");
+  div.className = `item ${className} ${seen && !seen.has(key) ? "new" : ""}`;
+  div.textContent = title;
+  const small = document.createElement("small");
+  small.textContent = detail;
+  div.append(small);
+  parent.append(div);
+  return key;
+}
+
+async function showCalendar() {
+  const { bookings, alerts } = await (await fetch("/calendar")).json();
+  const keys = new Set();
+  $("alerts").replaceChildren(alerts.length ? "" : "None.");
+  for (const a of alerts) {
+    const who = a.tenant ? `${a.tenant}, ${a.address}` : "Caller not identified";
+    keys.add(addItem($("alerts"), `a${a.id}`, "alert", a.problem, who));
+  }
+  $("bookings").replaceChildren(bookings.length ? "" : "Nothing booked.");
+  let lastDay;
+  for (const b of bookings) {
+    const when = new Date(b.starts_at);
+    const day = when.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+    if (day !== lastDay) {
+      const heading = document.createElement("h3");
+      heading.textContent = lastDay = day;
+      $("bookings").append(heading);
+    }
+    const time = when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    keys.add(addItem($("bookings"), `b${b.id}`, "", `${time} ${b.problem}`,
+      `${b.technician} (${b.trade}) for ${b.tenant}, ${b.address}. ${b.urgency.replaceAll("_", " ")}`));
+  }
+  seen ??= keys;
+}
+showCalendar();
+
 function showEvent(e) {
   if (e.type === "ConversationText") addLine(`${e.role === "user" ? "You" : "Agent"}: ${e.content}`);
   if (e.type === "FunctionCallRequest") {
     e.functions.forEach(f => addLine(`tool call: ${f.name} ${f.arguments}`, "tool"));
+    showCalendar(); // the action has already run by the time this arrives
   }
   if (e.type === "Error") addLine(`Error: ${e.description}`, "tool");
 }
